@@ -1,7 +1,6 @@
 name: olive-rank
 
 on:
-  schedule:
   workflow_dispatch: {}
 
 concurrency:
