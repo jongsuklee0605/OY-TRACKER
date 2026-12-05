@@ -457,3 +457,481 @@ def read_options(page, preorders):
 
 def start_watch(page):
     try:
+        page.evaluate(WATCH_JS)
+    except Exception as e:
+        log(f"안내 감시 시작 실패(무시): {str(e)[:60]}")
+
+
+def watched_remain(page):
+    """감시 장치가 잡은 '재고가 N개 남았습니다'의 숫자. 없으면 None."""
+    try:
+        vals = page.evaluate("() => window.__remain || []")
+        if vals:
+            return int(str(vals[-1]).replace(",", ""))
+    except Exception:
+        pass
+    try:
+        t = page.get_by_text(REMAIN_RE).first
+        if t.is_visible():
+            m = REMAIN_RE.search(t.inner_text())
+            if m:
+                return int(m.group(1).replace(",", ""))
+    except Exception:
+        pass
+    return None
+
+
+def watched_msgs(page):
+    try:
+        return list(page.evaluate("() => window.__msgs || []"))
+    except Exception:
+        return []
+
+
+def check_qty(page):
+    """구매수량 칸에 LOW_STOCK개를 입력해 보고, 그대로 들어가는지로 재고가 충분한지 판단"""
+    idx = page.evaluate(MARK_QTY_JS)
+    if idx is None or idx < 0:
+        return None
+    DIALOGS.clear()
+    want = str(LOW_STOCK)
+    qty = page.locator("[data-qty-target]").first
+    try:
+        qty.click(timeout=3000)
+        qty.press("Control+A")
+        qty.type(want, delay=60)
+        qty.press("Tab")
+    except Exception as e:
+        log(f"수량 입력 실패(무시): {str(e)[:60]}")
+        return None
+
+    page.wait_for_timeout(1500)
+    n = watched_remain(page)
+    try:
+        val = (page.evaluate(READ_INPUT_JS, idx) or "").strip()
+    except Exception:
+        val = ""
+    msgs = " / ".join(DIALOGS + watched_msgs(page))
+
+    if n is not None:                          # "재고가 N개 남았습니다" 를 잡았으면 그 숫자가 정답
+        return {"low": n < LOW_STOCK, "n": n}
+    if val == want:                            # 그대로 들어갔으면 충분
+        return {"low": False, "n": None}
+    if msgs and "재고" not in msgs and LIMIT_RE.search(msgs):
+        log(f"수량 {want}개가 구매 제한으로 막힌 것 같음 (재고 판단 불가): '{msgs[:80]}'")
+        return None
+    m = re.search(r"([\d,]+)\s*개", msgs) if "재고" in msgs else None
+    left = int(m.group(1).replace(",", "")) if m else None
+    log(f"수량 {want}개 입력 안 됨 (칸 값 '{val}') → 재고 부족 판단. 안내: '{msgs[:80]}'")
+    return {"low": True, "n": left}
+
+
+def remain_text(r):
+    if not r:
+        return ""
+    if r.get("low"):
+        return f"{r['n']}개 남음" if r.get("n") is not None else f"{LOW_STOCK}개 미만 남음"
+    return f"{LOW_STOCK}개 이상"
+
+
+def option_selected(page, ms=1500):
+    """옵션이 실제로 선택됐는지 (수량 칸이 생겼거나 재고 안내가 떴는지) 확인"""
+    end = time.time() + ms / 1000
+    while True:
+        try:
+            idx = page.evaluate(MARK_QTY_JS)
+            if (idx is not None and idx >= 0) or watched_remain(page) is not None:
+                return True
+        except Exception:
+            pass
+        if time.time() >= end:
+            return False
+        page.wait_for_timeout(250)
+
+
+def find_visible_text(scope, text, exact=True):
+    loc = scope.get_by_text(text, exact=exact)
+    for i in range(min(loc.count(), 8)):
+        if loc.nth(i).is_visible():
+            return loc.nth(i)
+    return None
+
+
+def select_option(page, oname):
+    """옵션 목록을 열고 해당 옵션을 선택. 실제로 선택된 게 확인되면 True."""
+    header = find_option_header(page)
+    if header is None:
+        return False
+    box = header.locator("xpath=ancestor::*[contains(., '원')][1]")
+
+    # (찾는 범위, 정확히 일치, 자바스크립트 클릭 여부) 순서대로 시도
+    attempts = [
+        (box, True, False),
+        (box, True, True),
+        (page, True, True),
+        (page, False, True),
+    ]
+    for scope, exact, use_js in attempts:
+        try:
+            item = find_visible_text(scope, oname, exact)
+            if item is None:
+                h = find_option_header(page)
+                if h is not None:
+                    h.click()
+                    page.wait_for_timeout(700)
+                item = find_visible_text(scope, oname, exact)
+            if item is None:
+                continue
+            if use_js:
+                item.evaluate(JS_CLICK)
+            else:
+                item.click(timeout=3000)
+            if option_selected(page):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def read_option_remains(page, goods_no, options):
+    """판매중인 옵션을 하나씩 골라 수량을 넣어 본다. 두 번째 옵션부터는 페이지를 새로 연다."""
+    remains = {}
+    first = True
+    select_ok = 0
+    select_fail = 0
+    targets = [n for n, sold in options.items() if not sold][:MAX_OPT_REMAIN]
+    for oname in targets:
+        if time.time() - T0 > TIME_LIMIT - 60:
+            log(f"{goods_no} 시간 부족 → 옵션 남은 수량 확인 일부 생략")
+            break
+        if select_ok == 0 and select_fail >= MAX_OPT_SELECT_FAIL:
+            log(f"{goods_no} 옵션 선택이 계속 안 됨 → 이 상품은 남은 수량 확인 생략")
+            break
+        try:
+            if not first:
+                time.sleep(random.uniform(*GAP))
+                open_page(page, detail_url(goods_no))
+            first = False
+            start_watch(page)
+            if not select_option(page, oname):
+                select_fail += 1
+                try:
+                    d = page.evaluate(DIAG_JS, oname)
+                    log(f"{goods_no} 옵션 '{oname[:20]}' 선택 안 됨 | 같은글자 {d['total']}개(보임 {d['shown']}) "
+                        f"| select태그 {d['sel']}개 | 입력칸 {d['inputs']} | 구조 {d['html']}")
+                except Exception as e:
+                    log(f"{goods_no} 옵션 '{oname[:20]}' 선택 안 됨 (진단 실패: {str(e)[:60]})")
+                continue
+            select_ok += 1
+            r = check_qty(page)
+            if r is None:
+                log(f"{goods_no} 옵션 '{oname[:20]}' 남은 수량 판단 못 함")
+            remains[oname] = r
+        except Exception as e:
+            log(f"{goods_no} 옵션 '{oname[:20]}' 남은 수량 확인 실패(무시): {str(e)[:60]}")
+    return remains
+
+
+class NoStockInfo(Exception):
+    """페이지는 열렸지만 재고 상태를 판단할 수 없는 경우 (판매종료 등)"""
+    pass
+
+
+def read_page_preorder(page, name):
+    """배송 안내나 상품명에 있는 상품 전체 예약 문구. 없으면 빈 문자열."""
+    lines = [l.strip() for l in page.inner_text("body").splitlines()]
+    notes = [l for l in lines if len(l) <= 50 and PAGE_PREORDER_RE.search(l)]
+    if PAGE_PREORDER_RE.search(name):
+        notes.insert(0, name)
+    return " / ".join(dict.fromkeys(notes))
+
+
+def get_stock(page, goods_no):
+    open_page(page, detail_url(goods_no))
+    name = get_name(page)
+    page_pre = read_page_preorder(page, name)   # 옵션 목록을 열기 전에 확인
+    preorders = {}
+    res = read_options(page, preorders)
+    if page_pre:
+        preorders[""] = page_pre
+
+    if res is None:
+        btns = [t.strip() for t in page.locator("button").all_inner_texts()]
+        if any(k in t for t in btns for k in ("바로구매", "구매하기", "예약구매", "예약주문")):
+            start_watch(page)
+            return {"name": name, "soldout": False, "options": {}, "remains": {"": check_qty(page)}, "preorder": preorders}
+        if any("품절" in t for t in btns):
+            return {"name": name, "soldout": True, "options": {}, "remains": {}, "preorder": preorders}
+        raise NoStockInfo("재고 상태를 판단할 수 없음 (구매 버튼을 못 찾음)")
+
+    options, debug = res
+    if not options:
+        raise RuntimeError(f"옵션 목록을 읽지 못함: {debug!r}")
+    remains = read_option_remains(page, goods_no, options)
+    return {"name": name, "soldout": all(options.values()), "options": options, "remains": remains, "preorder": preorders}
+
+
+def stock_label(so):
+    return "확인 못함" if so is None else ("🔴 품절" if so else "🟢 판매중")
+
+
+def describe_stock(s, g):
+    rm = s.get("remains", {})
+    pre = s.get("preorder", {})
+    pre_text = "".join(f" | 예약 {f'[{k}] ' if k else ''}{v}" for k, v in pre.items())
+    if s["options"]:
+        parts = []
+        for n, v in s["options"].items():
+            st = "품절" if v else "판매중"
+            if rm.get(n):
+                st += f", {remain_text(rm[n])}"
+            parts.append(f"{n}({st})")
+        return f"{s['name']} ({g}) 옵션 {len(s['options'])}개: {', '.join(parts)}{pre_text}"
+    rem = f", {remain_text(rm[''])}" if rm.get("") else ""
+    return f"{s['name']} ({g}) {'품절' if s['soldout'] else '판매중'} (옵션 없음{rem}){pre_text}"
+
+
+def get_stock_with_429_retry(page, g, label):
+    """429가 뜨면 잠깐 기다렸다가 같은 상품을 다시 시도. 다른 오류는 그대로 올려보냄."""
+    for attempt in range(RETRY_429 + 1):
+        try:
+            return get_stock(page, g)
+        except NoStockInfo:
+            raise
+        except Exception as e:
+            is_429 = "HTTP 429" in str(e)
+            if not is_429 or attempt >= RETRY_429 or time.time() - T0 > TIME_LIMIT:
+                raise
+            wait = random.uniform(*WAIT_429)
+            log(f"{label} {g} 요청 제한(429) → {wait:.0f}초 후 다시 시도 ({attempt + 1}/{RETRY_429})")
+            time.sleep(wait)
+
+
+def run_stock(page, prev):
+    log(f"[재고 모드] 상품 {len(GOODS)}개, 재고 부족 기준 {LOW_STOCK}개 미만")
+    stock, fails = {}, {}
+    no_info = set()
+    consec_fail = 0
+    stopped = None
+
+    for i, g in enumerate(GOODS, 1):
+        if time.time() - T0 > TIME_LIMIT:
+            stopped = f"시간 제한 ({i - 1}/{len(GOODS)}개 확인 후 중단)"
+            break
+        if consec_fail >= MAX_CONSEC_FAIL:
+            stopped = f"연속 {consec_fail}회 실패 → 접속 차단 의심 ({i - 1}/{len(GOODS)}개 확인 후 중단)"
+            break
+        label = f"[{i}/{len(GOODS)}]"
+        try:
+            stock[g] = get_stock_with_429_retry(page, g, label)
+            consec_fail = 0
+            log(f"{label} {describe_stock(stock[g], g)}")
+        except NoStockInfo as e:
+            consec_fail = 0
+            no_info.add(g)
+            fails[g] = str(e)[:100]
+            log(f"{label} {g} 판단 불가: {str(e)[:100]}")
+        except Exception as e:
+            consec_fail += 1
+            fails[g] = str(e)[:100]
+            log(f"{label} {g} 실패: {str(e)[:100]}")
+        time.sleep(random.uniform(*GAP))
+
+    # ---------- 실패한 상품 마지막에 한 번 더 시도 ----------
+    retry = [g for g in GOODS if g in fails and g not in no_info]
+    if retry and not stopped:
+        log(f"실패 상품 {len(retry)}개 재시도")
+        time.sleep(random.uniform(3, 5))
+        for g in retry:
+            if time.time() - T0 > TIME_LIMIT:
+                log("재시도 중 시간 제한 → 재시도 중단")
+                break
+            try:
+                stock[g] = get_stock_with_429_retry(page, g, "[재시도]")
+                fails.pop(g, None)
+                log(f"[재시도 성공] {describe_stock(stock[g], g)}")
+            except Exception as e:
+                fails[g] = str(e)[:100]
+                log(f"[재시도 실패] {g}: {str(e)[:100]}")
+            time.sleep(random.uniform(*GAP))
+
+    old_items = prev["items"]
+    prev_errors = prev["errors"]
+    now_items, now_errors, blocks = {}, {}, []
+    changed_cnt = 0
+    low_cnt = 0
+    pre_cnt = 0
+
+    for g in GOODS:
+        old = old_items.get(g, {})
+        old_lows = old.get("lows")
+        if old_lows is None:                       # 이전 버전 상태 파일 호환
+            old_lows = {"": True} if old.get("low") else {}
+        low_msgs = []
+        rm = {}
+        if g in stock:
+            s = stock[g]
+            rm = s.get("remains", {})
+            if s["options"]:
+                valid = {k for k, sold in s["options"].items() if not sold}
+            else:
+                valid = set() if s["soldout"] else {""}
+            # 품절됐거나 없어진 옵션은 '부족' 상태를 지움 (품절 알림이 따로 감)
+            lows = {k: True for k, v in old_lows.items() if v and k in valid}
+            for k, r in rm.items():
+                if not r:
+                    continue                       # 이번에 판단 못 했으면 이전 상태 유지
+                was = old_lows.get(k, False)
+                label = f"[{k}] " if k else ""
+                if r["low"]:
+                    lows[k] = True
+                    if not was:
+                        low_msgs.append(f"  · 🟠 재고 부족 {label}{remain_text(r)}")
+                else:
+                    lows.pop(k, None)
+                    if was:
+                        low_msgs.append(f"  · 🟢 재고 다시 넉넉함 {label}({LOW_STOCK}개 이상)")
+            cur = {"name": s["name"] or old.get("name", ""), "soldout": s["soldout"], "options": s["options"],
+                   "remains": {k: r for k, r in rm.items() if r}, "lows": lows}
+        else:
+            cur = {"name": old.get("name", ""), "soldout": old.get("soldout"), "options": old.get("options", {}),
+                   "remains": old.get("remains", {}), "lows": old_lows}
+            if g in fails:
+                now_errors[g] = fails[g]
+            elif g in prev_errors:
+                now_errors[g] = prev_errors[g]
+
+        # ---------- 예약판매 ----------
+        old_pre = old.get("preorder", {})
+        cur["preorder"] = stock[g].get("preorder", {}) if g in stock else old_pre
+        pre_changed = g in stock and set(cur["preorder"]) != set(old_pre)
+        if pre_changed:
+            pre_cnt += 1
+        now_items[g] = cur
+
+        changed = (old.get("soldout"), old.get("options", {})) != (cur["soldout"], cur["options"])
+        if changed and g in stock:
+            changed_cnt += 1
+        if low_msgs:
+            low_cnt += 1
+        if not (changed or low_msgs or pre_changed or ALWAYS) or g not in stock:
+            continue
+        if changed and g in old_items:
+            tag = "⚠️ 변화 "
+        elif any("🟠" in m for m in low_msgs):
+            tag = "🟠 재고 부족 "
+        elif pre_changed:
+            tag = "📅 예약판매 "
+        else:
+            tag = ""
+        title = f"{cur['name']} ({g})" if cur["name"] else g
+        lines = [f"{tag}{title}"]
+        opts = cur["options"] or {}
+        if opts:
+            sold = sum(1 for v in opts.values() if v)
+            lines.append(f"  · 재고: 옵션 {len(opts)}개 중 {sold}개 품절 ({stock_label(cur['soldout'])})")
+            old_opts = old.get("options") or {}
+            for oname, v in opts.items():
+                mark = ""
+                if oname in old_opts and old_opts[oname] != v:
+                    mark = f" ← 변화 (이전: {'품절' if old_opts[oname] else '판매중'})"
+                rem = f" · {remain_text(rm[oname])}" if rm.get(oname) else ""
+                pre = " · 📅 예약판매중" if oname in cur["preorder"] else ""
+                lines.append(f"      - {oname}: {stock_label(v)}{rem}{pre}{mark}")
+        else:
+            prev_label = f" (이전: {stock_label(old.get('soldout'))})" if changed and g in old_items else ""
+            rem = f" · {remain_text(rm[''])}" if rm.get("") else ""
+            lines.append(f"  · 재고: {stock_label(cur['soldout'])}{prev_label}{rem}")
+        lines.extend(low_msgs)
+        # 옵션에 표시된 게 없을 때만 상품 전체 표시를 한 줄 추가
+        if cur["preorder"] and not any(k in opts for k in cur["preorder"]):
+            lines.append("  · 📅 예약판매중")
+        elif old_pre and not cur["preorder"]:
+            lines.append("  · 📦 예약판매 종료")
+        lines.append(f"  {detail_url(g)}")
+        blocks.append("\n".join(lines))
+
+    err_lines = []
+    for g, msg in fails.items():
+        if prev_errors.get(g) != msg:
+            label = now_items[g].get("name") or g
+            err_lines.append(f"{label} ({g}) 재고 실패: {msg}")
+    if stopped:
+        err_lines.append(f"중단: {stopped}")
+        log(f"중단: {stopped}")
+    if err_lines:
+        shown = err_lines[:10]
+        extra = f"\n...외 {len(err_lines) - 10}건" if len(err_lines) > 10 else ""
+        blocks.append("❗ 확인 실패/중단 (이전 값 유지)\n" + "\n".join(shown) + extra)
+
+    has_issue = bool(changed_cnt or low_cnt or pre_cnt or err_lines)
+
+    # ALWAYS_NOTIFY=1이면 변화가 없어도 상품별 한 줄 요약을 붙임
+    summary_lines = []
+    if ALWAYS:
+        for g in GOODS:
+            if g not in stock:
+                continue
+            it = now_items[g]
+            opts = it["options"] or {}
+            extra = f" (옵션 {len(opts)}개 중 {sum(opts.values())}개 품절)" if opts else ""
+            r = stock[g].get("remains", {}).get("")
+            if r:
+                extra += f" ({remain_text(r)})"
+            if it.get("preorder"):
+                extra += " (📅 예약판매중)"
+            summary_lines.append(f"· {it['name'] or g}: {stock_label(it['soldout'])}{extra}")
+
+    if SUMMARY_FILE:
+        Path(SUMMARY_FILE).write_text(json.dumps(
+            {"goods": len(GOODS), "checked": len(stock), "issue": has_issue, "lines": summary_lines},
+            ensure_ascii=False))
+
+    ts = now_ts()
+    if has_issue:
+        send_slack(f"📦 [올리브영 재고 {ts}] 상품 {len(GOODS)}개 확인", blocks)
+    elif SUMMARY_FILE:
+        log("변화 없음 → 통합 알림 job에서 한 번에 전송")
+    elif ALWAYS or NOTIFY_NO_CHANGE:
+        msg = f"✅ [올리브영 재고 {ts}] 상품 {len(GOODS)}개 체크했으나 변경점이 없습니다. (재고 확인 {len(stock)}개)"
+        if summary_lines:
+            msg += "\n" + "\n".join(summary_lines)
+        post_slack(msg)
+    else:
+        log("변화 없음 (알림 생략)")
+
+    return {"items": now_items, "errors": now_errors}
+
+
+# ======================================================================
+
+def main():
+    if MODE not in ("stock", "rank"):
+        sys.exit(f"MODE 값이 잘못됐습니다: {MODE!r} (stock 또는 rank)")
+    if not GOODS:
+        sys.exit("상품번호가 없습니다. (GOODS_NO Secret 확인)")
+
+    prev = load_state(STATE_FILE)
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=["--disable-blink-features=AutomationControlled"])
+        context = browser.new_context(user_agent=UA, locale="ko-KR", timezone_id="Asia/Seoul", viewport={"width": 1366, "height": 900})
+        context.add_init_script(STEALTH_JS)
+        page = context.new_page()
+        page.on("dialog", on_dialog)
+        try:
+            if MODE == "rank":
+                new_state = run_rank(page, prev)
+            else:
+                new_state = run_stock(page, prev)
+        finally:
+            browser.close()
+
+    # 슬랙 전송이 성공한 뒤에만 상태 저장 (전송 실패 시 다음 실행에서 다시 알림)
+    STATE_FILE.write_text(json.dumps(new_state, ensure_ascii=False))
+    log(f"상태 저장 완료 ({STATE_FILE.name})")
+    log("끝")
+
+
+if __name__ == "__main__":
+    main()
